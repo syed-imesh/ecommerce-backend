@@ -1,0 +1,94 @@
+name: ecommerce-backend
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ecommerce}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ecommerce}
+      POSTGRES_DB: ${POSTGRES_DB:-ecommerce}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./scripts/db-init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
+    healthcheck:
+      # -h 127.0.0.1: the init-time temporary server only listens on a unix socket,
+      # so this only passes once the real server is up.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  api:
+    build: .
+    image: ecommerce-backend-api:latest
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_NAME: ecommerce-data-generator
+      ENVIRONMENT: ${ENVIRONMENT:-local}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ecommerce}:${POSTGRES_PASSWORD:-ecommerce}@db:5432/${POSTGRES_DB:-ecommerce}
+      TEST_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ecommerce}:${POSTGRES_PASSWORD:-ecommerce}@db:5432/ecommerce_test
+      GENERATED_DATA_DIR: /app/data/generated
+      DEFAULT_CURRENCY: INR
+      TAX_RATE: "0.18"
+      MAX_SIMULATION_COUNT: ${MAX_SIMULATION_COUNT:-5000}
+      SEED_ON_STARTUP: ${SEED_ON_STARTUP:-true}
+      # Only decides whether new batches are queued for upload (manifest status). No AWS access here.
+      S3_EXPORT_ENABLED: ${S3_EXPORT_ENABLED:-false}
+    ports:
+      - "${APP_HOST_PORT:-8000}:8000"
+    volumes:
+      - ./data/generated:/app/data/generated
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # Uploads exported batches to the S3 landing zone. Opt-in:  docker compose --profile s3 up -d
+  # The only service that receives AWS credentials (from .env.s3, never committed).
+  s3-exporter:
+    profiles: ["s3"]
+    image: ecommerce-backend-api:latest
+    entrypoint: ["python", "-m", "app.workers.s3_exporter"]
+    depends_on:
+      api:
+        condition: service_healthy   # the API container applies database migrations
+    env_file:
+      - path: .env.s3
+        required: false
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-local}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ecommerce}:${POSTGRES_PASSWORD:-ecommerce}@db:5432/${POSTGRES_DB:-ecommerce}
+      GENERATED_DATA_DIR: /app/data/generated
+      S3_EXPORT_ENABLED: ${S3_EXPORT_ENABLED:-false}
+      S3_DRY_RUN: ${S3_DRY_RUN:-true}
+      S3_BUCKET: ${S3_BUCKET:-syeddemodataset}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      AWS_REGION: ${S3_REGION:-us-east-1}
+      ACTIVITY_EXPORT_INTERVAL_SECONDS: ${ACTIVITY_EXPORT_INTERVAL_SECONDS:-300}
+      S3_DENIED_PRINCIPAL_ARNS: ${S3_DENIED_PRINCIPAL_ARNS:-}
+    volumes:
+      - ./data/generated:/app/data/generated
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys,time; p='/tmp/s3_exporter.heartbeat'; sys.exit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p) < 180 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  pgdata:

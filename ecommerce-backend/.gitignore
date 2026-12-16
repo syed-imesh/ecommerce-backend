@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+*.egg-info/
+
+# Generated batch files (keep the directory layout)
+data/generated/**/*
+!data/generated/**/
+!data/generated/**/.gitkeep
+.env.s3
+node_modules/
+.vscode/
+bot/quillbot-api/
